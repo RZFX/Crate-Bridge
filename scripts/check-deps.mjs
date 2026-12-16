@@ -19,6 +19,14 @@ export const isNewer = (latest, current) => {
   return false;
 };
 
+// Only report a release once Dependabot has had a fair chance to deliver it: 3 days default cooldown,
+// up to 7 days until its next weekly run, 1 day spare. Security alerts are not affected by this.
+export const GRACE_DAYS = 11;
+export const newestDue = (releases, now = Date.now()) =>
+  releases.filter((r) => now - Date.parse(r.date) >= GRACE_DAYS * 86_400_000)
+    .map((r) => r.version)
+    .sort((a, b) => (isNewer(a, b) ? -1 : 1))[0];
+
 async function get(url, headers = {}) {
   const r = await fetch(url, { headers: { 'User-Agent': 'crate-bridge-check-deps', ...headers } });
   if (!r.ok) throw new Error(`${url} → ${r.status}`);
@@ -34,9 +42,13 @@ async function main() {
   const deps = { ...pkg.dependencies, ...pkg.devDependencies };
   if (!Object.keys(deps).length) rows.push({ kind: 'npm', name: '(no dependencies)', current: '-', latest: '-', status: 'ok' });
   for (const [name, range] of Object.entries(deps)) {
-    const { version } = await get(`https://registry.npmjs.org/${name}/latest`);
+    const { time, 'dist-tags': tags } = await get(`https://registry.npmjs.org/${name}`);
     const cur = range.replace(/^[^\d]*/, '');
-    add('npm', name, cur, version, isNewer(version, cur));
+    const published = Object.entries(time)
+      .filter(([v]) => /^\d+\.\d+\.\d+$/.test(v) && !isNewer(v, tags.latest))
+      .map(([version, date]) => ({ version, date }));
+    const due = newestDue(published) || cur;
+    add('npm', name, cur, tags.latest, isNewer(due, cur));
   }
 
   const wfDir = path.join(root, '.github', 'workflows');
@@ -46,10 +58,13 @@ async function main() {
     try {
       // some repos (e.g. codeql-action) also publish non-semver releases, so pick the newest plain vX.Y.Z
       const rels = await get(`https://api.github.com/repos/${u.repo}/releases?per_page=30`, gh);
-      const latest = rels.filter((r) => !r.prerelease && !r.draft && /^v\d+\.\d+\.\d+$/.test(r.tag_name)).map((r) => r.tag_name)
-        .sort((a, b) => (isNewer(a, b) ? -1 : 1))[0];
-      if (!latest) throw new Error('no semver release found');
-      add('action', u.repo, u.version || u.ref, latest, u.version ? isNewer(latest, u.version) : false);
+      const stable = rels.filter((r) => !r.prerelease && !r.draft && /^v\d+\.\d+\.\d+$/.test(r.tag_name))
+        .map((r) => ({ version: r.tag_name, date: r.published_at }));
+      if (!stable.length) throw new Error('no semver release found');
+      const current = u.version || u.ref;
+      const latest = stable.map((r) => r.version).sort((a, b) => (isNewer(a, b) ? -1 : 1))[0];
+      const due = newestDue(stable) || current;
+      add('action', u.repo, current, latest, u.version ? isNewer(due, u.version) : false);
     } catch (e) { rows.push({ kind: 'action', name: u.repo, current: u.version || u.ref, latest: '?', status: `could not check (${e.message.split('→')[1]?.trim() || e.message})` }); }
   }
 
@@ -62,6 +77,7 @@ async function main() {
   const w = (k) => Math.max(...rows.map((r) => String(r[k]).length), k.length);
   const cols = ['kind', 'name', 'current', 'latest', 'status'];
   const widths = Object.fromEntries(cols.map((c) => [c, w(c)]));
+  console.log(`Releases younger than ${GRACE_DAYS} days do not count as outdated yet.\n`);
   console.log(cols.map((c) => c.padEnd(widths[c])).join('  '));
   for (const r of rows) console.log(cols.map((c) => String(r[c]).padEnd(widths[c])).join('  '));
   const bad = rows.filter((r) => r.status === 'OUTDATED');
